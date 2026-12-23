@@ -4,7 +4,7 @@ use crate::{
     config::{Action, PrivateAction},
     input::InputBackendId,
     shell::{
-        FocusResult, InvalidWorkspaceIndex, ModalBehavior, MoveResult, SeatExt, Trigger,
+        FocusResult, I3Target, InvalidWorkspaceIndex, ModalBehavior, MoveResult, SeatExt, Trigger,
         WorkspaceDelta,
         focus::{FocusTarget, target::KeyboardFocusTarget},
         layout::tiling::SwapWindowGrab,
@@ -187,16 +187,71 @@ impl State {
 
             Action::Workspace(key_num) => {
                 let current_output = seat.active_output();
-                let workspace = match key_num {
-                    0 => 9,
-                    x => x - 1,
+                let mut shell = self.common.shell.write();
+
+                // i3-style with one block of numbers per display: 1-10 switch the first
+                // display, 11-20 the second, ... - no matter where the pointer is.
+                let res = {
+                    let mut workspace_guard = self.common.workspace_state.update();
+                    let (output, idx) =
+                        match shell.workspaces.i3_target(key_num, &mut workspace_guard) {
+                            I3Target::Workspace(output, idx) => (output, idx),
+                            I3Target::NoDisplay => return,
+                            I3Target::Disabled => {
+                                // workspaces span displays: plain index on the current output
+                                let idx = match key_num {
+                                    0 => 9,
+                                    x => x as usize - 1,
+                                };
+                                (current_output.clone(), idx)
+                            }
+                        };
+                    shell
+                        .activate(
+                            &output,
+                            idx,
+                            WorkspaceDelta::new_shortcut(),
+                            &mut workspace_guard,
+                        )
+                        .map(|new_pos| (output, new_pos))
                 };
-                let _ = self.common.shell.write().activate(
-                    &current_output,
-                    workspace as usize,
-                    WorkspaceDelta::new_shortcut(),
-                    &mut self.common.workspace_state.update(),
-                );
+
+                if let Ok((output, new_pos)) = res
+                    && output != current_output
+                {
+                    // The workspace is on another output: move focus and pointer there.
+                    seat.set_active_output(&output);
+                    let new_target = shell
+                        .workspaces
+                        .active(&output)
+                        .unwrap()
+                        .1
+                        .focus_stack
+                        .get(seat)
+                        .last()
+                        .cloned()
+                        .map(Into::<KeyboardFocusTarget>::into);
+                    std::mem::drop(shell);
+
+                    let update_cursor = self.common.config.cosmic_conf.cursor_follows_focus;
+                    Shell::set_focus(self, new_target.as_ref(), seat, None, update_cursor);
+
+                    if let Some(ptr) = seat.get_pointer() {
+                        // Update cursor position if `set_focus` didn't already
+                        if !update_cursor || new_target.is_none() {
+                            ptr.motion(
+                                self,
+                                None,
+                                &MotionEvent {
+                                    location: new_pos.to_f64().as_logical(),
+                                    serial,
+                                    time,
+                                },
+                            );
+                        }
+                        ptr.frame(self);
+                    }
+                }
             }
 
             Action::LastWorkspace => {
@@ -296,27 +351,67 @@ impl State {
                     return;
                 };
                 let follow = matches!(x, Action::MoveToWorkspace(_));
-                let workspace = match x {
-                    Action::MoveToWorkspace(0) | Action::SendToWorkspace(0) => 9,
-                    Action::MoveToWorkspace(x) | Action::SendToWorkspace(x) => x - 1,
+                let key_num = match x {
+                    Action::MoveToWorkspace(x) | Action::SendToWorkspace(x) => x,
                     _ => unreachable!(),
                 };
-                let res = self.common.shell.write().move_current(
-                    seat,
-                    (&focused_output, Some(workspace as usize)),
-                    follow,
-                    None,
-                    &mut self.common.workspace_state.update(),
-                    &self.common.event_loop_handle,
-                );
-                if let Ok(Some((target, _point))) = res {
-                    Shell::set_focus(
-                        self,
-                        Some(&target),
+                let mut shell = self.common.shell.write();
+                let (res, to_output) = {
+                    let mut workspace_guard = self.common.workspace_state.update();
+                    // i3-style with one block of numbers per display: 1-10 are the
+                    // workspaces of the first display, 11-20 of the second, ...
+                    let (to_output, to_idx) =
+                        match shell.workspaces.i3_target(key_num, &mut workspace_guard) {
+                            I3Target::Workspace(output, idx) => (output, idx),
+                            I3Target::NoDisplay => return,
+                            I3Target::Disabled => {
+                                // workspaces span displays: plain index on the current output
+                                let idx = match key_num {
+                                    0 => 9,
+                                    x => x as usize - 1,
+                                };
+                                (focused_output.clone(), idx)
+                            }
+                        };
+                    let sent = seat.get_keyboard().unwrap().current_focus();
+                    let res = shell.move_current(
                         seat,
+                        (&to_output, Some(to_idx)),
+                        follow,
                         None,
-                        matches!(x, Action::MoveToWorkspace(_)),
+                        &mut workspace_guard,
+                        &self.common.event_loop_handle,
                     );
+                    // A window sent away without following it is the one to focus on its
+                    // new workspace, so it has keyboard focus once that workspace is shown.
+                    if !follow
+                        && res.is_ok()
+                        && let Some(KeyboardFocusTarget::Element(mapped)) = sent
+                    {
+                        shell.append_focus_stack(mapped, seat);
+                    }
+                    (res, to_output)
+                };
+                std::mem::drop(shell);
+
+                if let Ok(Some((target, new_pos))) = res {
+                    Shell::set_focus(self, Some(&target), seat, None, follow);
+                    // Followed the window to another output: take the pointer along.
+                    if follow
+                        && to_output != focused_output
+                        && let Some(ptr) = seat.get_pointer()
+                    {
+                        ptr.motion(
+                            self,
+                            None,
+                            &MotionEvent {
+                                location: new_pos.to_f64().as_logical(),
+                                serial,
+                                time,
+                            },
+                        );
+                        ptr.frame(self);
+                    }
                 }
             }
 

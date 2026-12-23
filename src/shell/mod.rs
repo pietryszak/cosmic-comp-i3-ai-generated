@@ -664,6 +664,7 @@ impl WorkspaceSet {
             self.workspaces.len() as u8 + 1,
             &workspace.handle,
             workspace.name.as_deref(),
+            workspace.i3_num,
             // this method is only used by code paths related to dynamic workspaces, so this should be fine
         );
         self.workspaces.push(workspace);
@@ -730,8 +731,17 @@ impl WorkspaceSet {
                 i as u8 + 1,
                 &workspace.handle,
                 workspace.name.as_deref(),
+                workspace.i3_num,
             );
         }
+    }
+
+    /// i3-style numbering: a workspace "exists" if it is shown, holds windows or is pinned.
+    /// Everything else (usually the empty workspace at the end) is only a placeholder.
+    fn i3_is_live(&self, idx: usize) -> bool {
+        self.workspaces
+            .get(idx)
+            .is_some_and(|w| idx == self.active || !w.is_empty() || w.pinned)
     }
 
     fn post_remove_workspace(
@@ -853,6 +863,17 @@ impl WorkspaceSet {
                 })
             })
     }
+}
+
+/// Where a numbered workspace shortcut leads, see `Workspaces::i3_target`.
+#[derive(Debug)]
+pub enum I3Target {
+    /// Workspaces span displays: no per-display numbering, use the plain index.
+    Disabled,
+    /// The shortcut belongs to a display, which isn't connected.
+    NoDisplay,
+    /// Index of the workspace on the given output.
+    Workspace(Output, usize),
 }
 
 #[derive(Debug)]
@@ -1214,6 +1235,15 @@ impl Workspaces {
     ) {
         let old_mode = self.mode;
         self.mode = config.cosmic_conf.workspaces.workspace_mode;
+        if old_mode != self.mode && self.mode == WorkspaceMode::Global {
+            // i3-style numbers only exist while displays have separate workspaces
+            for set in self.sets.values_mut() {
+                for workspace in set.workspaces.iter_mut() {
+                    workspace.i3_num = None;
+                }
+                set.update_workspace_idxs(workspace_state);
+            }
+        }
         self.layout = config.cosmic_conf.workspaces.workspace_layout;
         self.appearance = config.cosmic_conf.appearance_settings;
 
@@ -1364,12 +1394,158 @@ impl Workspaces {
                 for set in self.sets.values_mut() {
                     set.ensure_last_empty(workspace_state, xdg_activation_state);
                 }
+                self.i3_renumber(workspace_state);
             }
         }
 
         for set in self.sets.values_mut() {
             set.refresh()
         }
+    }
+
+    /// Per-display workspace numbers: every output has its own workspaces 1, 2, 3, ...
+    ///
+    /// Existing ("live") workspaces keep their number for as long as they exist.
+    /// New ones get the lowest free number above their predecessors on the same output,
+    /// placeholders are renumbered freely, so they never block a number.
+    fn i3_renumber(&mut self, workspace_state: &mut WorkspaceUpdateGuard<'_, State>) {
+        fn next_free(above: u32, used: &[u32], reserved: &[u32]) -> u32 {
+            let mut num = above + 1;
+            while used.contains(&num) || reserved.contains(&num) {
+                num += 1;
+            }
+            num
+        }
+
+        for set in self.sets.values_mut() {
+            // Numbers held by live workspaces. Should two of them share a number
+            // (e.g. after moving a workspace to this output), the later one gets a new one.
+            let mut used: Vec<u32> = Vec::new();
+            for idx in 0..set.workspaces.len() {
+                if !set.i3_is_live(idx) {
+                    continue;
+                }
+                let workspace = &mut set.workspaces[idx];
+                match workspace.i3_num {
+                    Some(num) if !used.contains(&num) => used.push(num),
+                    Some(_) => workspace.i3_num = None,
+                    None => {}
+                }
+            }
+
+            // Number live workspaces, which don't have one yet.
+            let mut above = 0;
+            for idx in 0..set.workspaces.len() {
+                if !set.i3_is_live(idx) {
+                    continue;
+                }
+                let workspace = &mut set.workspaces[idx];
+                let num = match workspace.i3_num {
+                    Some(num) => num,
+                    None => {
+                        let num = next_free(above, &used, &[]);
+                        used.push(num);
+                        workspace.i3_num = Some(num);
+                        if workspace.name.is_none() {
+                            workspace_state.set_workspace_name(&workspace.handle, num.to_string());
+                        }
+                        num
+                    }
+                };
+                above = above.max(num);
+            }
+
+            // Placeholders show the number they would get, if they were used.
+            let mut reserved: Vec<u32> = Vec::new();
+            let mut above = 0;
+            for idx in 0..set.workspaces.len() {
+                let live = set.i3_is_live(idx);
+                let workspace = &mut set.workspaces[idx];
+                if live {
+                    above = above.max(workspace.i3_num.unwrap_or(0));
+                    continue;
+                }
+                let num = next_free(above, &used, &reserved);
+                reserved.push(num);
+                above = num;
+                if workspace.i3_num != Some(num) {
+                    workspace.i3_num = Some(num);
+                    if workspace.name.is_none() {
+                        workspace_state.set_workspace_name(&workspace.handle, num.to_string());
+                    }
+                }
+            }
+        }
+    }
+
+    /// Outputs ordered by position (left to right, then top to bottom):
+    /// the first one is "display 1" for the workspace shortcuts.
+    fn i3_outputs(&self) -> Vec<Output> {
+        let mut outputs: Vec<Output> = self.sets.keys().cloned().collect();
+        outputs.sort_by_key(|output| {
+            let loc = output.geometry().loc;
+            (loc.x, loc.y)
+        });
+        outputs
+    }
+
+    /// Resolves the number of a workspace shortcut the i3 way, with one block of ten
+    /// numbers per display: 1-10 are workspaces 1-10 of the first display, 11-20 are
+    /// workspaces 1-10 of the second display and so on (0 counts as 10).
+    ///
+    /// The workspace is created, sorted in between the existing ones of that display,
+    /// if it doesn't exist yet.
+    pub fn i3_target(
+        &mut self,
+        key_num: u8,
+        workspace_state: &mut WorkspaceUpdateGuard<'_, State>,
+    ) -> I3Target {
+        if self.mode != WorkspaceMode::OutputBound {
+            return I3Target::Disabled;
+        }
+        let key_num = if key_num == 0 { 10 } else { key_num as usize };
+        let num = ((key_num - 1) % 10) as u32 + 1;
+        let Some(output) = self.i3_outputs().into_iter().nth((key_num - 1) / 10) else {
+            return I3Target::NoDisplay;
+        };
+        let Some(set) = self.sets.get_mut(&output) else {
+            return I3Target::NoDisplay;
+        };
+
+        if let Some(idx) = (0..set.workspaces.len())
+            .find(|idx| set.workspaces[*idx].i3_num == Some(num) && set.i3_is_live(*idx))
+        {
+            return I3Target::Workspace(output, idx);
+        }
+
+        let pos = (0..set.workspaces.len())
+            .find(|idx| {
+                !set.i3_is_live(*idx) || set.workspaces[*idx].i3_num.is_none_or(|n| n > num)
+            })
+            .unwrap_or(set.workspaces.len());
+
+        let mut workspace = create_workspace(
+            workspace_state,
+            &set.output,
+            &set.group,
+            false,
+            set.tiling_enabled,
+            set.theme.clone(),
+            set.appearance,
+        );
+        workspace.i3_num = Some(num);
+        set.workspaces.insert(pos, workspace);
+        if pos <= set.active {
+            set.active += 1;
+        }
+        if let Some((previous, _)) = set.previously_active.as_mut()
+            && pos <= *previous
+        {
+            *previous += 1;
+        }
+        set.update_workspace_idxs(workspace_state);
+
+        I3Target::Workspace(output, pos)
     }
 
     pub fn get(&self, num: usize, output: &Output) -> Option<&Workspace> {
@@ -5403,8 +5579,11 @@ fn workspace_set_idx(
     idx: u8,
     handle: &WorkspaceHandle,
     name: Option<&str>,
+    i3_num: Option<u32>,
 ) {
-    state.set_workspace_name(handle, name.unwrap_or(&format!("{}", idx)));
+    // i3-style numbering: prefer the global workspace number over the per-output index
+    let fallback = i3_num.unwrap_or(idx as u32);
+    state.set_workspace_name(handle, name.unwrap_or(&format!("{}", fallback)));
     state.set_workspace_coordinates(handle, &[idx as u32]);
 }
 

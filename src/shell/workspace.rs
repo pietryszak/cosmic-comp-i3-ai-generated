@@ -111,6 +111,9 @@ pub struct Workspace {
     pub pinned: bool,
     pub id: Option<String>,
     pub name: Option<String>,
+    /// i3-style workspace number: unique on its output and stable while the workspace exists.
+    /// Only meaningful while displays have separate workspaces.
+    pub i3_num: Option<u32>,
 
     pub handle: WorkspaceHandle,
     pub focus_stack: FocusStacks,
@@ -402,6 +405,7 @@ impl Workspace {
             pinned: false,
             id: None,
             name: None,
+            i3_num: None,
             handle,
             focus_stack: FocusStacks::default(),
             image_copy: ImageCopySessions::default(),
@@ -436,6 +440,7 @@ impl Workspace {
             pinned: true,
             id: pinned.id.clone(),
             name: pinned.name.clone(),
+            i3_num: None,
             handle,
             focus_stack: FocusStacks::default(),
             image_copy: ImageCopySessions::default(),
