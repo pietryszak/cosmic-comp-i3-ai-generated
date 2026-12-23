@@ -68,7 +68,7 @@ updated.
 ## Status
 
 Tried in a Pop!\_OS 26.04 virtual machine with two virtual displays: switching workspaces
-per display, creating workspaces on demand and sending windows between displays behaved as
-described. The focus hand-over for sent windows was added last and has not been tried yet.
+per display, creating workspaces on demand, sending windows between displays and the focus
+hand-over for sent windows behaved as described. It has not been tried on real hardware.
 Workspaces of a display that gets disconnected move to another display and may get new
 numbers there.
