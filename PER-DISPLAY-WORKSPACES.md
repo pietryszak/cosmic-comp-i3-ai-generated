@@ -37,38 +37,53 @@ nothing changes.
 ## Shortcuts
 
 `Super+1` ... `Super+9` already switch to workspace 1-9 of the first display with the stock
-key bindings. For the rest, add custom bindings in
-`~/.config/cosmic/com.system76.CosmicSettings.Shortcuts/v1/custom`, for example:
+key bindings. The file [`i3-workspaces/shortcuts.ron`](i3-workspaces/shortcuts.ron) adds
+the rest as custom bindings:
 
-```ron
-{
-    (modifiers: [Super], key: "0"): Workspace(10),
-    // Super+Shift+digit: workspaces of the second display
-    (modifiers: [Super, Shift], key: "1"): Workspace(11),
-    (modifiers: [Super, Shift], key: "2"): Workspace(12),
-    // ... up to
-    (modifiers: [Super, Shift], key: "0"): Workspace(20),
-    // Super+Ctrl(+Shift)+digit: send the focused window to a workspace of display 1 (2)
-    (modifiers: [Super, Ctrl], key: "1"): SendToWorkspace(1),
-    (modifiers: [Super, Shift, Ctrl], key: "1"): SendToWorkspace(11),
-}
-```
+| Shortcut                    | Action                                           |
+|-----------------------------|--------------------------------------------------|
+| `Super+1` ... `Super+0`       | workspace 1-10 of display 1                      |
+| `Super+Shift+1` ... `0`       | workspace 1-10 of display 2                      |
+| `Super+Alt+1` ... `0`         | workspace 1-10 of display 3                      |
+| `Super+Ctrl+1` ... `0`        | send the focused window to a workspace of display 1 |
+| `Super+Ctrl+Shift+1` ... `0`  | send the focused window to a workspace of display 2 |
+| `Super+Ctrl+Alt+1` ... `0`    | send the focused window to a workspace of display 3 |
 
-Note that the stock bindings use `Super+Shift+digit` for `MoveToWorkspace` and `Super+0` for
+It belongs in `~/.config/cosmic/com.system76.CosmicSettings.Shortcuts/v1/custom`. Note that
+the stock bindings use `Super+Shift+digit` for `MoveToWorkspace` and `Super+0` for
 `LastWorkspace`; the custom file overrides them.
 
-## Building
+## Installing
 
 The branch is based on upstream commit `2a9fa03`, the version packaged for Pop!\_OS 26.04 at
-the end of December 2026. Build it like upstream (`cargo build --release`) and replace
-`/usr/bin/cosmic-comp`, for example with `dpkg-divert` so that package updates do not
-overwrite it. The patched binary has to be rebuilt when the other COSMIC components are
-updated.
+the end of December 2026. On Pop!\_OS 26.04 with COSMIC:
+
+```sh
+git clone https://github.com/pietryszak/cosmic-comp-i3-ai-generated
+cd cosmic-comp-i3-ai-generated
+./i3-workspaces/install.sh
+```
+
+Then log out and back in. The script
+
+- warns if the installed `cosmic-comp` package was built from a different commit,
+- installs the build dependencies and `rustup` (the Rust version is pinned in
+  `rust-toolchain.toml`),
+- builds the compositor (`cargo build --release --locked`),
+- keeps the packaged binary as `/usr/bin/cosmic-comp.distrib` (`dpkg-divert`, so package
+  updates do not overwrite the patched one) and installs the patched one in its place,
+- installs the shortcuts, unless you already have custom shortcuts.
+
+`sudo cosmic-comp-i3-rollback` restores the packaged compositor. The patched binary has to
+be rebuilt when the other COSMIC components are updated.
 
 ## Status
 
 Tried in a Pop!\_OS 26.04 virtual machine with two virtual displays: switching workspaces
 per display, creating workspaces on demand, sending windows between displays and the focus
-hand-over for sent windows behaved as described. It has not been tried on real hardware.
+hand-over for sent windows behaved as described. It has not been tried on real hardware or
+with a third display. The install script was run from scratch in a clean Ubuntu 26.04
+container (the base of Pop!\_OS 26.04), not on a fresh Pop!\_OS installation; there the
+build took about 6 GB of RAM and 3 GB of disk space.
 Workspaces of a display that gets disconnected move to another display and may get new
 numbers there.
